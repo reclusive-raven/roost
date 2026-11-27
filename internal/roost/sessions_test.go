@@ -201,7 +201,8 @@ func TestPublishOnlyAdds(t *testing.T) {
 	dir := t.TempDir()
 	root := t.TempDir()
 	work, m := bundleOf(t, dir, "a.jsonl")
-	for i, want := range []string{"2026/11/2026-11-03-01", "2026/11/2026-11-03-02"} {
+	// Both in the same minute: the day's number keeps them apart.
+	for i, want := range []string{"2026/11/2026-11-03T1200-01", "2026/11/2026-11-03T1200-02"} {
 		if _, err := publish(t.Context(), work, root, now, &m); err != nil {
 			t.Fatal(i, err)
 		}
@@ -213,7 +214,7 @@ func TestPublishOnlyAdds(t *testing.T) {
 	if err != nil || len(found) != 2 || found[0].SHA256 == "" {
 		t.Fatalf("manifests = %+v, err = %v", found, err)
 	}
-	if found, err = manifests(root, map[string]bool{"2026/11/2026-11-03-01": true}); err != nil || len(found) != 1 {
+	if found, err = manifests(root, map[string]bool{"2026/11/2026-11-03T1200-01": true}); err != nil || len(found) != 1 {
 		t.Fatalf("skip: %+v, %v", found, err)
 	}
 	stale, _ := filepath.Glob(filepath.Join(root, "2026", "11", "*.partial"))
@@ -242,11 +243,14 @@ func TestPublishResumesAfterACrashedCopy(t *testing.T) {
 	if _, err := publish(t.Context(), work, root, now, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Bundle != "2026/11/2026-11-03-01" {
+	if m.Bundle != "2026/11/2026-11-03T1200-01" {
 		t.Fatalf("bundle = %s", m.Bundle)
 	}
-	if err := verifyBundle(t.Context(), filepath.Join(root, "2026", "11", "2026-11-03-01.tar.zst"), m); err != nil {
+	if err := verifyBundle(t.Context(), filepath.Join(root, "2026", "11", "2026-11-03T1200-01.tar.zst"), m); err != nil {
 		t.Fatal(err)
+	}
+	if stale, _ := filepath.Glob(filepath.Join(root, "2026", "11", "*.partial")); len(stale) != 0 {
+		t.Fatalf("left behind: %v", stale)
 	}
 }
 

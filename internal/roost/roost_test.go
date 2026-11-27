@@ -1,6 +1,7 @@
 package roost
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -283,5 +284,53 @@ func TestLoadConfig(t *testing.T) {
 	}
 	if _, err := Load(filepath.Join(dir, "none.toml")); err == nil || !strings.Contains(err.Error(), "archive_dir") {
 		t.Errorf("missing file: %v", err)
+	}
+}
+
+// Bundles named before 2026-11-28 (YYYY-MM-DD-NN) stay where they are. New
+// ones carry the time and keep counting from them, and every command reads
+// both.
+func TestOldAndNewBundleNamesShareAFolder(t *testing.T) {
+	m := testApp(t, Source{Kind: "claude", Dir: filepath.Join(t.TempDir(), "projects")})
+	root, dir := m.Config.ArchiveDir, t.TempDir()
+	month := filepath.Join(root, "2026", "11")
+	if err := os.MkdirAll(month, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	work, old := bundleOf(t, dir, "a.jsonl")
+	sum, err := copyFile(work, filepath.Join(month, "2026-11-03-01.tar.zst"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Bundle, old.Created, old.SHA256 = "2026/11/2026-11-03-01", now.Add(-2*time.Hour), sum
+	data, _ := json.Marshal(old)
+	if err := os.WriteFile(filepath.Join(month, "2026-11-03-01.manifest.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	morning := time.Date(2026, 11, 3, 9, 5, 0, 0, time.UTC)
+	work, man := bundleOf(t, dir, "b.jsonl")
+	for _, want := range []string{"2026/11/2026-11-03T0905-02", "2026/11/2026-11-03T0905-03"} {
+		if _, err := publish(t.Context(), work, root, morning, &man); err != nil || man.Bundle != want {
+			t.Fatalf("bundle = %s, want %s, err %v", man.Bundle, want, err)
+		}
+	}
+	found, err := manifests(root, nil)
+	if err != nil || len(found) != 3 || found[0].Bundle != old.Bundle || found[2].Bundle != man.Bundle {
+		t.Fatalf("manifests out of order: %+v, %v", found, err)
+	}
+	if n, err := m.reconcile(t.Context()); err != nil || n != 3 {
+		t.Fatalf("reconciled %d, %v", n, err)
+	}
+	out := t.TempDir()
+	var buf strings.Builder
+	if err := m.cmdRestore(t.Context(), &buf, []string{"a", "--to", out}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "a.jsonl")); err != nil || string(got) != "body of a.jsonl\n" {
+		t.Fatalf("restored %q, %v", got, err)
+	}
+	buf.Reset()
+	if err := m.cmdVerify(t.Context(), &buf, nil); err != nil || strings.Count(buf.String(), "ok ") != 3 || !strings.Contains(buf.String(), "ok 2026/11/2026-11-03-01 ") {
+		t.Fatalf("verify: %s, %v", buf.String(), err)
 	}
 }

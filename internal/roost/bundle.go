@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,7 +38,7 @@ type Entry struct {
 // complete.
 type Manifest struct {
 	Version int       `json:"version"`
-	Bundle  string    `json:"bundle"` // YYYY/MM/YYYY-MM-DD-NN under the archive folder
+	Bundle  string    `json:"bundle"` // YYYY/MM/YYYY-MM-DDTHHMM-NN (before 2026-11-28: YYYY/MM/YYYY-MM-DD-NN) under the archive folder
 	Created time.Time `json:"created"`
 	SHA256  string    `json:"sha256"`
 	Bytes   int64     `json:"bytes"`
@@ -185,15 +186,19 @@ func publish(ctx context.Context, work, root string, now time.Time, m *Manifest)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	name, err := nextName(dir, now.Format("2006-01-02"))
+	day := now.Format("2006-01-02")
+	n, err := nextNumber(dir, day)
 	if err != nil {
 		return "", err
 	}
+	name := fmt.Sprintf("%sT%s-%02d", day, now.Format("1504"), n)
 	dest := filepath.Join(dir, name+bundleExt)
 	if _, err := os.Lstat(dest); err == nil {
 		return "", fmt.Errorf("refusing to replace %s", name)
 	}
-	partial := dest + ".partial"
+	// Named without the time, so the next publish that day reuses a copy a
+	// crash left behind instead of leaving it in the archive folder.
+	partial := filepath.Join(dir, fmt.Sprintf("%s-%02d", day, n)+bundleExt+".partial")
 	defer func() { _ = os.Remove(partial) }()
 	sum, err := copyFile(work, partial)
 	if err != nil {
@@ -239,20 +244,28 @@ func copyFile(from, to string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), out.Close()
 }
 
-// nextName is the day's next free bundle number.
-func nextName(dir, day string) (string, error) {
+// nextNumber is the day's next free bundle number. It counts bundles named
+// day-NN (before 2026-11-28) and dayTHHMM-NN alike, so the two never share
+// a number.
+func nextNumber(dir, day string) (int, error) {
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	next := 1
 	for _, f := range files {
-		var n int
-		if _, err := fmt.Sscanf(strings.TrimPrefix(f.Name(), day+"-"), "%d", &n); err == nil && strings.HasPrefix(f.Name(), day+"-") && strings.HasSuffix(f.Name(), bundleExt) {
+		rest, ok := strings.CutPrefix(f.Name(), day)
+		if rest, ok = strings.CutSuffix(rest, bundleExt); !ok {
+			continue
+		}
+		if len(rest) > 6 && rest[0] == 'T' && rest[5] == '-' {
+			rest = rest[5:] // THHMM-NN
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(rest, "-")); err == nil && strings.HasPrefix(rest, "-") && n > 0 {
 			next = max(next, n+1)
 		}
 	}
-	return fmt.Sprintf("%s-%02d", day, next), nil
+	return next, nil
 }
 
 // manifests reads every manifest in the archive folder, oldest first. skip
