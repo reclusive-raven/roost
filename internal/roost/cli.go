@@ -37,6 +37,8 @@ const usage = `usage: roost [--config path] <command> [flags]
   restore <id> --to <dir>              extract a session's newest archived copy
   verify [bundle...]                   re-read bundles and check every hash
   reindex                              rebuild the index from the bundles and local files
+  migrate plan|copy|check|switch [--dry-run] [--codex-titles file] [--max-gb n]
+                                       move batch bundles to one bundle per session
   config [key]                         the configuration in effect
   version
 `
@@ -103,6 +105,8 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return app.cmdVerify(ctx, out, rest)
 	case "reindex":
 		return app.cmdReindex(ctx, out, rest)
+	case "migrate":
+		return app.cmdMigrate(ctx, out, rest)
 	}
 	return errUsage
 }

@@ -47,8 +47,9 @@ type Found struct {
 	Orphans   int    // kept links whose source is gone
 	Pending   []File // to publish, oldest first
 	Same      []Same
-	Indexable []File   // finished transcripts, archived or not
-	Release   []string // orphans whose bytes are archived and may go
+	Indexable []File          // finished transcripts, archived or not
+	Release   []string        // orphans whose bytes are archived and may go
+	Busy      map[string]bool // sessions with a file still in use
 }
 
 func kindOf(entry string) string {
@@ -101,7 +102,7 @@ func (m *App) scan(ctx context.Context, known Known, hash bool) (Found, error) {
 
 // scanIdle is scan with files counted finished after idle.
 func (m *App) scanIdle(ctx context.Context, known Known, hash bool, idle time.Duration) (Found, error) {
-	var found Found
+	found := Found{Busy: map[string]bool{}}
 	cutoff := m.Now().Add(-idle)
 	for _, src := range m.Config.Sources {
 		root, err := filepath.EvalSymlinks(src.Dir)
@@ -145,10 +146,13 @@ func (m *App) walk(ctx context.Context, src Source, root, live string, cutoff ti
 			return nil
 		}
 		found.Files++
+		entry := src.Name() + "/" + filepath.ToSlash(rel)
 		if info.ModTime().After(cutoff) {
+			key, _ := sessionOf(entry)
+			found.Busy[key] = true
 			return nil
 		}
-		f := File{Entry: src.Name() + "/" + filepath.ToSlash(rel), Path: path, Kind: src.Kind, Size: info.Size(), Modified: info.ModTime()}
+		f := File{Entry: entry, Path: path, Kind: src.Kind, Size: info.Size(), Modified: info.ModTime()}
 		if src.Kind == "claude" && m.excluded(projectOf(rel)) {
 			return release(time.Time{})
 		}
@@ -192,17 +196,4 @@ func hashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// nextBatch takes files up to max source bytes, at least one, so a file
-// larger than a bundle still goes out alone.
-func nextBatch(pending []File, limit int64) (batch, rest []File) {
-	var total int64
-	for i, f := range pending {
-		if i > 0 && total+f.Size > limit {
-			return pending[:i], pending[i:]
-		}
-		total += f.Size
-	}
-	return pending, nil
 }

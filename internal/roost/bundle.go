@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,12 +32,12 @@ type Entry struct {
 	SHA256   string    `json:"sha256"`
 }
 
-// Manifest describes a published bundle. It sits beside the bundle, holds no
-// transcript text and is written last, so its presence means the bundle is
-// complete.
+// Manifest describes a published bundle. It sits beside the bundle and is
+// written last, so its presence means the bundle is complete. It holds no
+// transcript text beyond the redacted title in the bundle's name.
 type Manifest struct {
 	Version int       `json:"version"`
-	Bundle  string    `json:"bundle"` // YYYY/MM/YYYY-MM-DDTHHMM-NN (before 2026-11-28: YYYY/MM/YYYY-MM-DD-NN) under the archive folder
+	Bundle  string    `json:"bundle"` // YYYY/MM/DD/YYYY-MM-DDTHHMM-title-id under the archive folder; YYYY/MM/YYYY-MM-DD-NN before 2026-11-28
 	Created time.Time `json:"created"`
 	SHA256  string    `json:"sha256"`
 	Bytes   int64     `json:"bytes"`
@@ -174,44 +173,61 @@ func verifyBundle(ctx context.Context, path string, m Manifest) error {
 	return nil
 }
 
-// publish copies a checked bundle into the archive folder, verifies the copy
-// and only then gives it its name, then writes the manifest. It adds files and
-// never replaces one. The folder must already exist: a Drive that is not
-// mounted fails here rather than filling a local look-alike.
-func publish(ctx context.Context, work, root string, now time.Time, m *Manifest) (string, error) {
+// publish copies a checked bundle into the archive folder as rel/name,
+// verifies the copy and only then gives it its name, then writes the
+// manifest. It adds files and never replaces one: a name already taken gets
+// -2, -3 and so on, except a bundle a crash left without its manifest that
+// holds these same bytes, which is finished instead. The archive folder must
+// already exist: a Drive that is not mounted fails here rather than filling a
+// local look-alike.
+func publish(ctx context.Context, work, root, rel, name string, created time.Time, m *Manifest) (string, error) {
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("archive folder is not available: %w", errors.Join(err, fs.ErrNotExist))
 	}
-	dir := filepath.Join(root, now.Format("2006"), now.Format("01"))
+	dir := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	day := now.Format("2006-01-02")
-	n, err := nextNumber(dir, day)
+	sum, err := hashFile(work)
 	if err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("%sT%s-%02d", day, now.Format("1504"), n)
-	dest := filepath.Join(dir, name+bundleExt)
-	if _, err := os.Lstat(dest); err == nil {
-		return "", fmt.Errorf("refusing to replace %s", name)
+	var dest string
+	copied := false
+	for i := 1; ; i++ {
+		n := name
+		if i > 1 {
+			n = fmt.Sprintf("%s-%d", name, i)
+		}
+		dest = filepath.Join(dir, n+bundleExt)
+		_, bundleErr := os.Lstat(dest)
+		if _, err := os.Lstat(filepath.Join(dir, n+manifestExt)); !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if errors.Is(bundleErr, fs.ErrNotExist) {
+			name = n
+			break
+		}
+		if got, err := hashFile(dest); err == nil && got == sum {
+			name, copied = n, true
+			break
+		}
 	}
-	// Named without the time, so the next publish that day reuses a copy a
-	// crash left behind instead of leaving it in the archive folder.
-	partial := filepath.Join(dir, fmt.Sprintf("%s-%02d", day, n)+bundleExt+".partial")
-	defer func() { _ = os.Remove(partial) }()
-	sum, err := copyFile(work, partial)
-	if err != nil {
-		return "", err
+	if !copied {
+		partial := dest + ".partial"
+		defer func() { _ = os.Remove(partial) }()
+		if got, err := copyFile(work, partial); err != nil || got != sum {
+			return "", errors.Join(errors.New("published copy does not match its bundle"), err)
+		}
+		if got, err := hashFile(partial); err != nil || got != sum {
+			return "", errors.Join(errors.New("published copy does not match its bundle"), err)
+		}
+		if err := os.Rename(partial, dest); err != nil {
+			return "", err
+		}
 	}
-	if got, err := hashFile(partial); err != nil || got != sum {
-		return "", errors.Join(errors.New("published copy does not match its bundle"), err)
-	}
-	if err := os.Rename(partial, dest); err != nil {
-		return "", err
-	}
-	m.Bundle = now.Format("2006") + "/" + now.Format("01") + "/" + name
-	m.Created = now
+	m.Bundle = rel + "/" + name
+	m.Created = created
 	m.SHA256 = sum
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -242,30 +258,6 @@ func copyFile(from, to string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), out.Close()
-}
-
-// nextNumber is the day's next free bundle number. It counts bundles named
-// day-NN (before 2026-11-28) and dayTHHMM-NN alike, so the two never share
-// a number.
-func nextNumber(dir, day string) (int, error) {
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
-	next := 1
-	for _, f := range files {
-		rest, ok := strings.CutPrefix(f.Name(), day)
-		if rest, ok = strings.CutSuffix(rest, bundleExt); !ok {
-			continue
-		}
-		if len(rest) > 6 && rest[0] == 'T' && rest[5] == '-' {
-			rest = rest[5:] // THHMM-NN
-		}
-		if n, err := strconv.Atoi(strings.TrimPrefix(rest, "-")); err == nil && strings.HasPrefix(rest, "-") && n > 0 {
-			next = max(next, n+1)
-		}
-	}
-	return next, nil
 }
 
 // manifests reads every manifest in the archive folder, oldest first. skip

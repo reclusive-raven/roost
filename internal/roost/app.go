@@ -22,8 +22,6 @@ import (
 )
 
 const (
-	// bundleEvery spaces bundles once a full one's worth is not waiting.
-	bundleEvery = 20 * time.Hour
 	// staleAfter is how long without a complete pass before status fails.
 	staleAfter = 48 * time.Hour
 	// lagLimit is how long finished files may wait with no new bundle.
@@ -147,14 +145,12 @@ func (m *App) Run(ctx context.Context, opt RunOptions) (stats Stats, err error) 
 		}
 	}
 	stats["released"] = len(found.Release)
-	summary, err := m.rec.Summary(ctx)
-	if err != nil {
+	if paused, err := m.migrating(ctx); err != nil {
 		return stats, err
-	}
-	if opt.Flush || due(m.Now(), summary.Last, found.Pending, m.bundleBytes()) {
-		if err := m.archive(ctx, stats, found.Pending, opt); err != nil {
-			return stats, err
-		}
+	} else if paused {
+		m.Log.Info("archiving paused while bundles move to per-session names")
+	} else if err := m.archive(ctx, stats, sessions(found.Pending, found.Busy), opt); err != nil {
+		return stats, err
 	}
 	if !opt.Dry {
 		deadline, cancel := context.WithTimeout(ctx, indexShare)
@@ -181,36 +177,41 @@ func (m *App) Run(ctx context.Context, opt RunOptions) (stats Stats, err error) 
 	return stats, nil
 }
 
-// due says whether to bundle now: a full bundle is waiting, or the last one
-// has aged out.
-func due(now, last time.Time, pending []File, full int64) bool {
-	if len(pending) == 0 {
-		return false
-	}
-	var total int64
-	for _, f := range pending {
-		total += f.Size
-	}
-	return total >= full || last.IsZero() || now.Sub(last) >= bundleEvery
-}
-
 func (m *App) bundleBytes() int64 { return int64(m.Config.BundleMaxMB) << 20 }
 
-// archive publishes up to max_bundles_per_run bundles, or all with Flush. A
-// dry run stops after building and checking one, then deletes it.
-func (m *App) archive(ctx context.Context, stats Stats, pending []File, opt RunOptions) error {
+// archive publishes one bundle per finished session, oldest first, until
+// max_bundles_per_run times bundle_max_mb of source bytes has gone out, or
+// all with Flush. A dry run stops after building and checking one, then
+// deletes it.
+func (m *App) archive(ctx context.Context, stats Stats, snaps []Snapshot, opt RunOptions) error {
+	if len(snaps) == 0 {
+		return nil
+	}
 	tmp := filepath.Join(m.Config.DataDir, "tmp")
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return err
 	}
-	for i := 0; opt.Flush || i < m.Config.MaxBundlesPerRun; i++ {
-		batch, rest := nextBatch(pending, m.bundleBytes())
-		if len(batch) == 0 {
+	ixPath, err := m.indexPath()
+	if err != nil {
+		return err
+	}
+	ix, err := openIndex(ctx, ixPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ix.close() }()
+	titles := m.codexTitles(ctx)
+	budget := m.bundleBytes() * int64(max(m.Config.MaxBundlesPerRun, 1))
+	var spent int64
+	for _, s := range snaps {
+		if !opt.Flush && spent >= budget {
 			return nil
 		}
-		pending = rest
+		for _, f := range s.Files {
+			spent += f.Size
+		}
 		work := filepath.Join(tmp, "bundle.tar.zst")
-		manifest, err := writeBundle(ctx, work, batch)
+		manifest, err := writeBundle(ctx, work, s.Files)
 		if err == nil {
 			err = verifyBundle(ctx, work, manifest)
 		}
@@ -218,13 +219,18 @@ func (m *App) archive(ctx context.Context, stats Stats, pending []File, opt RunO
 			_ = os.Remove(work)
 			return err
 		}
+		if len(manifest.Entries) == 0 {
+			_ = os.Remove(work)
+			continue
+		}
 		stats["bundled_files"] += len(manifest.Entries)
 		stats["bundled_mb"] += int(manifest.Bytes >> 20)
 		if opt.Dry {
 			m.Log.Info("dry bundle built and checked", "files", len(manifest.Entries), "bytes", manifest.Bytes)
 			return os.Remove(work)
 		}
-		dest, err := publish(ctx, work, m.Config.ArchiveDir, m.Now(), &manifest)
+		rel, name := bundlePath(s.Key, s.ID, m.describe(ctx, ix.db, titles, s))
+		dest, err := publish(ctx, work, m.Config.ArchiveDir, rel, name, m.Now(), &manifest)
 		_ = os.Remove(work)
 		if err != nil {
 			return err

@@ -10,8 +10,8 @@ import (
 	_ "modernc.org/sqlite" // the database/sql driver
 )
 
-// Record notes what the archive holds. It keeps paths and hashes, never
-// transcript text, and can always be rebuilt from the manifests in the
+// Record notes what the archive holds. It keeps paths and hashes, and no
+// transcript text beyond the redacted titles in bundle names, and can always be rebuilt from the manifests in the
 // archive. Times are stored as nanoseconds: a coarser clock than the file
 // system's makes every unchanged file look changed.
 type Record struct{ db *sql.DB }
@@ -49,7 +49,7 @@ func openRecord(ctx context.Context, path string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.ExecContext(ctx, recordSchema); err != nil {
+	if _, err := db.ExecContext(ctx, recordSchema+migrateSchema); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -104,7 +104,24 @@ func (r *Record) Known(ctx context.Context) (Known, error) {
 		k.Hashes[hashKey(kindOf(entry), c.SHA256)] = c
 		k.Bundles[c.Bundle] = true
 	}
-	return k, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return k, err
+	}
+	// Bundles a move has published are known too, so reconcile does not
+	// reread them every pass before the record points at them.
+	moved, err := r.db.QueryContext(ctx, `SELECT bundle FROM snapshots WHERE bundle != ''`)
+	if err != nil {
+		return k, err
+	}
+	defer func() { _ = moved.Close() }()
+	for moved.Next() {
+		var b string
+		if err := moved.Scan(&b); err != nil {
+			return k, err
+		}
+		k.Bundles[b] = true
+	}
+	return k, moved.Err()
 }
 
 func (r *Record) inTx(ctx context.Context, fn func(*sql.Tx) error) error {

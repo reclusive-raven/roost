@@ -2,6 +2,7 @@ package roost
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,7 +223,7 @@ func TestVerifyCatchesADamagedBundle(t *testing.T) {
 	if err := m.cmdVerify(t.Context(), &out, nil); err != nil || !strings.Contains(out.String(), "1 bundles checked, 0 failed") {
 		t.Fatalf("clean verify %q, %v", out.String(), err)
 	}
-	paths, _ := filepath.Glob(filepath.Join(m.Config.ArchiveDir, "*", "*", "*.tar.zst"))
+	paths, _ := filepath.Glob(filepath.Join(m.Config.ArchiveDir, "*", "*", "*", "*.tar.zst"))
 	data, err := os.ReadFile(paths[0])
 	if err != nil {
 		t.Fatal(err)
@@ -287,50 +288,198 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-// Bundles named before 2026-11-28 (YYYY-MM-DD-NN) stay where they are. New
-// ones carry the time and keep counting from them, and every command reads
-// both.
-func TestOldAndNewBundleNamesShareAFolder(t *testing.T) {
-	m := testApp(t, Source{Kind: "claude", Dir: filepath.Join(t.TempDir(), "projects")})
-	root, dir := m.Config.ArchiveDir, t.TempDir()
+const (
+	sessA = "11111111-2222-4333-8444-555555555555"
+	sessB = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+)
+
+// oldBundle publishes files as a batch bundle the way roost named them
+// before 2026-11-28, at root/2026/11/name.
+func oldBundle(t *testing.T, root, name string, created time.Time, files map[string]string) Manifest {
+	t.Helper()
+	dir := t.TempDir()
+	var list []File
+	for entry, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(entry))
+		writeAged(t, p, body, 48*time.Hour)
+		list = append(list, File{Entry: entry, Path: p})
+	}
+	work := filepath.Join(dir, "work.tar.zst")
+	man, err := writeBundle(t.Context(), work, list)
+	if err != nil {
+		t.Fatal(err)
+	}
 	month := filepath.Join(root, "2026", "11")
 	if err := os.MkdirAll(month, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	work, old := bundleOf(t, dir, "a.jsonl")
-	sum, err := copyFile(work, filepath.Join(month, "2026-11-03-01.tar.zst"))
+	if man.SHA256, err = copyFile(work, filepath.Join(month, name+bundleExt)); err != nil {
+		t.Fatal(err)
+	}
+	man.Bundle, man.Created = "2026/11/"+name, created
+	data, _ := json.Marshal(man)
+	if err := os.WriteFile(filepath.Join(month, name+manifestExt), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return man
+}
+
+func claudeLine(ts, kind, text string) string {
+	if kind == "custom-title" {
+		return `{"type":"custom-title","customTitle":"` + text + `"}` + "\n"
+	}
+	return `{"type":"user","timestamp":"` + ts + `","message":{"content":"` + text + `"}}` + "\n"
+}
+
+// The move to per-session bundles: a session split over two batch bundles
+// comes out whole, a file archived twice keeps both versions, every check
+// passes, the record follows, restore reads the new layout and nothing old
+// is removed.
+func TestMigrateToSessionBundles(t *testing.T) {
+	m := testApp(t, Source{Kind: "claude", Dir: filepath.Join(t.TempDir(), "projects")})
+	root := m.Config.ArchiveDir
+	start := time.Date(2026, 11, 1, 18, 5, 0, 0, time.UTC)
+	mainA := "claude/projects/p/" + sessA + ".jsonl"
+	subA := "claude/projects/p/" + sessA + "/subagents/agent-1.jsonl"
+	mainB := "claude/projects/p/" + sessB + ".jsonl"
+	memory := "claude/projects/p/memory/MEMORY.md"
+	v1 := claudeLine(start.Format(time.RFC3339), "user", "hello") + claudeLine("", "custom-title", "Fix the Build!")
+	first := oldBundle(t, root, "2026-11-02-01", now.Add(-30*time.Hour), map[string]string{mainA: v1, mainB: claudeLine(start.Add(time.Hour).Format(time.RFC3339), "user", "token=hunter2 deploy"), memory: "notes"})
+	second := oldBundle(t, root, "2026-11-02-02", now.Add(-26*time.Hour), map[string]string{subA: "sub", mainA: v1 + claudeLine(start.Format(time.RFC3339), "user", "again")})
+	if n, err := m.reconcile(t.Context()); err != nil || n != 2 {
+		t.Fatalf("reconciled %d, %v", n, err)
+	}
+	if _, err := m.rebuild(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := m.rec.Known(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	old.Bundle, old.Created, old.SHA256 = "2026/11/2026-11-03-01", now.Add(-2*time.Hour), sum
-	data, _ := json.Marshal(old)
-	if err := os.WriteFile(filepath.Join(month, "2026-11-03-01.manifest.json"), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	morning := time.Date(2026, 11, 3, 9, 5, 0, 0, time.UTC)
-	work, man := bundleOf(t, dir, "b.jsonl")
-	for _, want := range []string{"2026/11/2026-11-03T0905-02", "2026/11/2026-11-03T0905-03"} {
-		if _, err := publish(t.Context(), work, root, morning, &man); err != nil || man.Bundle != want {
-			t.Fatalf("bundle = %s, want %s, err %v", man.Bundle, want, err)
+	var out strings.Builder
+	for _, step := range []string{"plan", "copy", "check", "switch"} {
+		out.Reset()
+		if err := m.cmdMigrate(t.Context(), &out, []string{step}); err != nil {
+			t.Fatalf("%s: %v\n%s", step, err, out.String())
 		}
 	}
-	found, err := manifests(root, nil)
-	if err != nil || len(found) != 3 || found[0].Bundle != old.Bundle || found[2].Bundle != man.Bundle {
-		t.Fatalf("manifests out of order: %+v, %v", found, err)
-	}
-	if n, err := m.reconcile(t.Context()); err != nil || n != 3 {
-		t.Fatalf("reconciled %d, %v", n, err)
-	}
-	out := t.TempDir()
-	var buf strings.Builder
-	if err := m.cmdRestore(t.Context(), &buf, []string{"a", "--to", out}); err != nil {
+	local := start.Local()
+	day, stamp := local.Format("2006/01/02"), local.Format("2006-01-02T1504")
+	bundleA := day + "/" + stamp + "-fix-the-build-55555555"
+	all, err := manifests(root, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(filepath.Join(out, "a.jsonl")); err != nil || string(got) != "body of a.jsonl\n" {
-		t.Fatalf("restored %q, %v", got, err)
+	got := map[string]int{}
+	for _, man := range all {
+		got[man.Bundle] = len(man.Entries)
 	}
-	buf.Reset()
-	if err := m.cmdVerify(t.Context(), &buf, nil); err != nil || strings.Count(buf.String(), "ok ") != 3 || !strings.Contains(buf.String(), "ok 2026/11/2026-11-03-01 ") {
-		t.Fatalf("verify: %s, %v", buf.String(), err)
+	if got[bundleA] != 2 || got[bundleA+"-2"] != 1 || got[first.Bundle] != 3 || got[second.Bundle] != 2 || len(got) != 6 {
+		t.Fatalf("bundles %v", got)
+	}
+	for b := range got {
+		if strings.Contains(b, "hunter2") {
+			t.Fatalf("a secret reached a name: %s", b)
+		}
+	}
+	after, err := m.rec.Known(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Entries[mainA].Bundle != bundleA+"-2" || after.Entries[subA].Bundle != bundleA || !after.Entries[mainA].Archived.Equal(before.Entries[mainA].Archived) {
+		t.Fatalf("record: %+v", after.Entries)
+	}
+	for entry, c := range after.Entries {
+		if isOldBundle(c.Bundle) {
+			t.Fatalf("%s still points at %s", entry, c.Bundle)
+		}
+	}
+	dest := t.TempDir()
+	if err := m.cmdRestore(t.Context(), &out, []string{sessA, "--to", dest}); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := os.ReadFile(filepath.Join(dest, sessA+".jsonl")); err != nil || !strings.HasSuffix(string(body), "again\"}}\n") {
+		t.Fatalf("restored %q, %v", body, err)
+	}
+	out.Reset()
+	if err := m.cmdVerify(t.Context(), &out, nil); err != nil || strings.Count(out.String(), "ok ") != 6 {
+		t.Fatalf("verify: %s, %v", out.String(), err)
+	}
+	if err := m.cmdMigrate(t.Context(), &out, []string{"plan"}); err == nil {
+		t.Fatal("planned a second move")
+	}
+}
+
+// From plan to switch, passes still link but publish nothing, and a check
+// finds a planned bundle that never arrived.
+func TestMigrationPausesArchiving(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "projects")
+	m := testApp(t, Source{Kind: "claude", Dir: dir})
+	oldBundle(t, m.Config.ArchiveDir, "2026-11-02-01", now.Add(-30*time.Hour), map[string]string{"claude/projects/p/" + sessA + ".jsonl": "{}\n"})
+	var out strings.Builder
+	if err := m.cmdMigrate(t.Context(), &out, []string{"plan"}); err != nil {
+		t.Fatal(err)
+	}
+	writeAged(t, filepath.Join(dir, "p", sessB+".jsonl"), "{}\n", 48*time.Hour)
+	if stats, err := m.Run(t.Context(), RunOptions{}); err != nil || stats["linked"] != 1 || stats["bundles"] != 0 {
+		t.Fatalf("pass during the move %v, %v", stats, err)
+	}
+	if err := m.cmdMigrate(t.Context(), &out, []string{"check"}); !errors.Is(err, errCheck) {
+		t.Fatalf("check before copy: %v", err)
+	}
+	if err := m.cmdMigrate(t.Context(), &out, []string{"switch"}); err == nil {
+		t.Fatal("switched before copying")
+	}
+}
+
+// A session gets one bundle named for its start and title, and waits while
+// any of its files is still in use.
+func TestRunPublishesOneBundlePerSession(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "projects")
+	m := testApp(t, Source{Kind: "claude", Dir: dir})
+	start := now.Add(-50 * time.Hour)
+	writeAged(t, filepath.Join(dir, "p", sessA+".jsonl"), claudeLine(start.Format(time.RFC3339Nano), "user", "Morning plan")+claudeLine("", "custom-title", "Morning plan"), 48*time.Hour)
+	writeAged(t, filepath.Join(dir, "p", sessA, "subagents", "agent-1.jsonl"), "{}\n", 30*time.Hour)
+	writeAged(t, filepath.Join(dir, "p", sessB+".jsonl"), "{}\n", 48*time.Hour)
+	writeAged(t, filepath.Join(dir, "p", sessB, "tool-results", "r.txt"), "busy", time.Hour)
+	stats, err := m.Run(t.Context(), RunOptions{})
+	if err != nil || stats["bundles"] != 1 || stats["bundled_files"] != 2 {
+		t.Fatalf("pass %v, %v", stats, err)
+	}
+	local := start.Local()
+	want := local.Format("2006/01/02") + "/" + local.Format("2006-01-02T1504") + "-morning-plan-55555555"
+	known, err := m.rec.Known(t.Context())
+	if err != nil || known.Entries["claude/projects/p/"+sessA+".jsonl"].Bundle != want {
+		t.Fatalf("bundle %+v, want %s, %v", known.Entries, want, err)
+	}
+}
+
+func TestSessionOf(t *testing.T) {
+	for entry, want := range map[string]string{
+		"claude/projects/p/" + sessA + ".jsonl":                                     "claude:" + sessA,
+		"claude/projects/p/" + sessA + "/tool-results/x.txt":                        "claude:" + sessA,
+		"claude/projects/p/" + sessA + ".custom-title.json":                         "claude:" + sessA,
+		"claude/projects/w-" + sessB + "-x/" + sessA + ".jsonl":                     "claude:" + sessA,
+		"claude/projects/p/memory/MEMORY.md":                                        "files:claude/projects/p",
+		"codex/sessions/2026/11/27/rollout-2026-11-27T23-51-08-" + sessB + ".jsonl": "codex:" + sessB,
+		"codex/archived_sessions/rollout-a.jsonl":                                   "codex:rollout-a",
+	} {
+		if got, _ := sessionOf(entry); got != want {
+			t.Errorf("sessionOf(%s) = %s, want %s", entry, got, want)
+		}
+	}
+}
+
+func TestBundlePath(t *testing.T) {
+	at := time.Date(2026, 11, 27, 9, 5, 0, 0, time.Local)
+	rel, name := bundlePath("codex:"+sessB, sessB, Described{Start: at, Title: "Disk space: clean up ~/Library (mail me at a@b.co)"})
+	if rel != "2026/11/27" || name != "2026-11-27T0905-disk-space-clean-up-library-mail-me-at-redacted-eeeeeeee" {
+		t.Fatalf("%s %s", rel, name)
+	}
+	if _, name = bundlePath("claude:x", "x", Described{Start: at}); name != "2026-11-27T0905-untitled-x" {
+		t.Fatal(name)
+	}
+	if got := slug(strings.Repeat("word ", 30)); len(got) > slugLimit || strings.HasSuffix(got, "-") {
+		t.Fatalf("slug %q", got)
 	}
 }

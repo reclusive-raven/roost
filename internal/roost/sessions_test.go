@@ -126,32 +126,6 @@ func TestMissingSourceIsNoted(t *testing.T) {
 	}
 }
 
-func TestDue(t *testing.T) {
-	small := []File{{Size: 10}}
-	if due(now, now.Add(-time.Hour), nil, 100) {
-		t.Error("nothing waiting is not due")
-	}
-	if due(now, now.Add(-time.Hour), small, 100) {
-		t.Error("a small batch waits for the day's bundle")
-	}
-	if !due(now, now.Add(-time.Hour), []File{{Size: 100}}, 100) {
-		t.Error("a full bundle goes at once")
-	}
-	if !due(now, now.Add(-bundleEvery), small, 100) || !due(now, time.Time{}, small, 100) {
-		t.Error("an aged or first bundle is due")
-	}
-}
-
-func TestNextBatch(t *testing.T) {
-	batch, rest := nextBatch([]File{{Size: 5}, {Size: 5}, {Size: 5}}, 10)
-	if len(batch) != 2 || len(rest) != 1 {
-		t.Fatalf("batch %d rest %d", len(batch), len(rest))
-	}
-	if batch, rest = nextBatch([]File{{Size: 50}, {Size: 1}}, 10); len(batch) != 1 || len(rest) != 1 {
-		t.Fatalf("an oversized file goes alone: batch %d rest %d", len(batch), len(rest))
-	}
-}
-
 func bundleOf(t *testing.T, dir string, names ...string) (string, Manifest) {
 	t.Helper()
 	var files []File
@@ -201,9 +175,8 @@ func TestPublishOnlyAdds(t *testing.T) {
 	dir := t.TempDir()
 	root := t.TempDir()
 	work, m := bundleOf(t, dir, "a.jsonl")
-	// Both in the same minute: the day's number keeps them apart.
-	for i, want := range []string{"2026/11/2026-11-03T1200-01", "2026/11/2026-11-03T1200-02"} {
-		if _, err := publish(t.Context(), work, root, now, &m); err != nil {
+	for i, want := range []string{"2026/11/03/2026-11-03T1200-a-x", "2026/11/03/2026-11-03T1200-a-x-2"} {
+		if _, err := publish(t.Context(), work, root, "2026/11/03", "2026-11-03T1200-a-x", now, &m); err != nil {
 			t.Fatal(i, err)
 		}
 		if m.Bundle != want {
@@ -214,10 +187,10 @@ func TestPublishOnlyAdds(t *testing.T) {
 	if err != nil || len(found) != 2 || found[0].SHA256 == "" {
 		t.Fatalf("manifests = %+v, err = %v", found, err)
 	}
-	if found, err = manifests(root, map[string]bool{"2026/11/2026-11-03T1200-01": true}); err != nil || len(found) != 1 {
+	if found, err = manifests(root, map[string]bool{"2026/11/03/2026-11-03T1200-a-x": true}); err != nil || len(found) != 1 {
 		t.Fatalf("skip: %+v, %v", found, err)
 	}
-	stale, _ := filepath.Glob(filepath.Join(root, "2026", "11", "*.partial"))
+	stale, _ := filepath.Glob(filepath.Join(root, "2026", "11", "03", "*.partial"))
 	if len(stale) != 0 {
 		t.Fatalf("left behind: %v", stale)
 	}
@@ -227,7 +200,7 @@ func TestPublishNeverCreatesTheArchiveFolder(t *testing.T) {
 	dir := t.TempDir()
 	work, m := bundleOf(t, dir, "a.jsonl")
 	root := filepath.Join(dir, "not-mounted")
-	if _, err := publish(t.Context(), work, root, now, &m); err == nil {
+	if _, err := publish(t.Context(), work, root, "2026/11/03", "n", now, &m); err == nil {
 		t.Fatal("published to a missing folder")
 	}
 	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
@@ -235,21 +208,26 @@ func TestPublishNeverCreatesTheArchiveFolder(t *testing.T) {
 	}
 }
 
-func TestPublishResumesAfterACrashedCopy(t *testing.T) {
+// A crash can leave a partial copy, or a whole bundle without its manifest.
+// The next publish reuses the first and finishes the second.
+func TestPublishResumesAfterACrash(t *testing.T) {
 	dir := t.TempDir()
 	root := t.TempDir()
 	work, m := bundleOf(t, dir, "a.jsonl")
-	writeAged(t, filepath.Join(root, "2026", "11", "2026-11-03-01.tar.zst.partial"), "half a bundle", time.Hour)
-	if _, err := publish(t.Context(), work, root, now, &m); err != nil {
+	day := filepath.Join(root, "2026", "11", "03")
+	writeAged(t, filepath.Join(day, "n.tar.zst.partial"), "half a bundle", time.Hour)
+	if _, err := copyFile(work, filepath.Join(day, "m.tar.zst")); err != nil {
 		t.Fatal(err)
 	}
-	if m.Bundle != "2026/11/2026-11-03T1200-01" {
-		t.Fatalf("bundle = %s", m.Bundle)
+	for _, name := range []string{"n", "m"} {
+		if _, err := publish(t.Context(), work, root, "2026/11/03", name, now, &m); err != nil || m.Bundle != "2026/11/03/"+name {
+			t.Fatalf("bundle = %s, %v", m.Bundle, err)
+		}
+		if err := checkPublished(t.Context(), filepath.Join(day, name+".tar.zst"), m); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := verifyBundle(t.Context(), filepath.Join(root, "2026", "11", "2026-11-03T1200-01.tar.zst"), m); err != nil {
-		t.Fatal(err)
-	}
-	if stale, _ := filepath.Glob(filepath.Join(root, "2026", "11", "*.partial")); len(stale) != 0 {
+	if stale, _ := filepath.Glob(filepath.Join(day, "*.partial")); len(stale) != 0 {
 		t.Fatalf("left behind: %v", stale)
 	}
 }
